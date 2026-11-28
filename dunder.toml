@@ -1,0 +1,8 @@
+name = "viska"
+version = "0.1.0"
+root = "src/viska.ddr"
+test_root = "tests/suite.ddr"
+
+[examples]
+viska = "examples/cli.ddr"
+pubsub = "examples/pubsub.ddr"

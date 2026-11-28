@@ -1,0 +1,74 @@
+// Self-contained viska demo: spins up an embedded MQTT 3.1.1 broker on an
+// ephemeral localhost port, connects a subscriber and a publisher, exchanges
+// retained and QoS 1 wildcard messages, and shuts down cleanly.
+
+capability network
+
+import std.net as net
+import std.sync as sync
+import ..src.broker as broker
+import ..src.client as client
+
+struct BrokerArgs {
+    listener: net.TcpListener,
+    config: broker.BrokerConfig,
+    cancel: sync.CancelToken,
+}
+
+fn run_broker(move args: BrokerArgs) -> i32 {
+    match broker.serve_tcp(&args.listener, &args.config, &args.cancel) {
+        .Ok => 0,
+        .Err(_) => 1,
+    }
+}
+
+fn main() {
+    listener := net.TcpListener::listen(net.loopback(), 0, 32).unwrap()
+    port := u16(listener.local_port())
+    cancel := sync.CancelToken::new()
+
+    print(f"viska demo broker listening on 127.0.0.1:{port}")
+
+    task scope srv(1) with (network) {
+        b_task := srv.spawn(run_broker, move BrokerArgs {
+            listener: listener,
+            config: broker.BrokerConfig::default(),
+            cancel: cancel.clone_handle(),
+        })
+
+        // Connect publisher and set a retained status message.
+        pub_cfg := client.ClientConfig::new("127.0.0.1", port, "demo-pub")
+        mut publisher := client.Client::connect(&pub_cfg).unwrap()
+        publisher.publish_text("sensors/nordic/status", "online", u8(1), true).unwrap()
+
+        // Connect subscriber with a wildcard filter — receives retained message immediately.
+        sub_cfg := client.ClientConfig::new("127.0.0.1", port, "demo-sub")
+        mut subscriber := client.Client::connect(&sub_cfg).unwrap()
+        granted := subscriber.subscribe("sensors/+/+", u8(1)).unwrap()
+        print(f"subscribed to sensors/+/+ (granted QoS {granted})")
+
+        match subscriber.poll_message(2000).unwrap() {
+            .Some(msg) => {
+                txt := msg.payload_text().unwrap()
+                print(f"[retained={msg.retain} qos={msg.qos}] {msg.topic} -> {txt}")
+            },
+            .None => print("no retained message"),
+        }
+
+        // Publish a live QoS 1 reading.
+        publisher.publish_text("sensors/nordic/temp", "21.4 C", u8(1), false).unwrap()
+        match subscriber.poll_message(2000).unwrap() {
+            .Some(msg) => {
+                txt := msg.payload_text().unwrap()
+                print(f"[retained={msg.retain} qos={msg.qos}] {msg.topic} -> {txt}")
+            },
+            .None => print("no live message"),
+        }
+
+        _ := publisher.disconnect()
+        _ := subscriber.disconnect()
+        cancel.cancel()
+        rc := b_task.join()
+        print(f"broker exited cleanly (code {rc})")
+    }
+}

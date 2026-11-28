@@ -1,0 +1,394 @@
+// RFC 6455 WebSocket server handshake & binary framing for MQTT over WebSocket.
+// Includes a self-contained SHA-1 implementation (used solely for Sec-WebSocket-Accept).
+
+import std.base64 as base64
+import std.bytes as bytes
+import std.text as text
+
+pub const OP_CONTINUATION: u8 = 0
+pub const OP_TEXT: u8 = 1
+pub const OP_BINARY: u8 = 2
+pub const OP_CLOSE: u8 = 8
+pub const OP_PING: u8 = 9
+pub const OP_PONG: u8 = 10
+
+const WS_GUID: string = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+const MAX_HANDSHAKE_BYTES: i32 = 16384
+
+// ─── SHA-1 (RFC 3174) for RFC 6455 Sec-WebSocket-Accept ──────────────────────
+
+fn rotl32(x: i64, n: i32) -> i64 {
+    masked := x.bit_and(4294967295)
+    masked.shl(n).bit_or(masked.shr(32 - n)).bit_and(4294967295)
+}
+
+fn push_be32(out: &mut []u8, v: i64) {
+    out.push(u8(v.shr(24).bit_and(255)))
+    out.push(u8(v.shr(16).bit_and(255)))
+    out.push(u8(v.shr(8).bit_and(255)))
+    out.push(u8(v.bit_and(255)))
+}
+
+pub fn sha1(input: &[]u8) -> []u8 {
+    mut h0: i64 = 1732584193 // 0x67452301
+    mut h1: i64 = 4023233417 // 0xEFCDAB89
+    mut h2: i64 = 2562383102 // 0x98BADCFE
+    mut h3: i64 = 271733878  // 0x10325476
+    mut h4: i64 = 3285377520 // 0xC3D2E1F0
+
+    length := input.len
+    full := length / 64
+    rem := length % 64
+    mut tail_len := 64
+    if rem >= 56 { tail_len = 128 }
+    mut tail: [u8; 128] = [0; 128]
+    for i in 0..rem { tail[i] = input[full * 64 + i] }
+    tail[rem] = u8(128)
+    bits := i64(length) * 8
+    for i in 0..8 { tail[tail_len - 1 - i] = u8(bits.shr(i * 8).bit_and(255)) }
+
+    mut w: [i64; 80] = [0; 80]
+    total_blocks := full + tail_len / 64
+    for block in 0..total_blocks {
+        if block < full {
+            base := block * 64
+            for i in 0..16 {
+                at := base + i * 4
+                w[i] = i64(input[at]).shl(24)
+                    .bit_or(i64(input[at + 1]).shl(16))
+                    .bit_or(i64(input[at + 2]).shl(8))
+                    .bit_or(i64(input[at + 3]))
+            }
+        } else {
+            base := (block - full) * 64
+            for i in 0..16 {
+                at := base + i * 4
+                w[i] = i64(tail[at]).shl(24)
+                    .bit_or(i64(tail[at + 1]).shl(16))
+                    .bit_or(i64(tail[at + 2]).shl(8))
+                    .bit_or(i64(tail[at + 3]))
+            }
+        }
+        for i in 16..80 {
+            w[i] = rotl32(w[i - 3].bit_xor(w[i - 8]).bit_xor(w[i - 14]).bit_xor(w[i - 16]), 1)
+        }
+
+        mut a := h0
+        mut b := h1
+        mut c := h2
+        mut d := h3
+        mut e := h4
+
+        for i in 0..80 {
+            mut f: i64 = 0
+            mut k: i64 = 0
+            if i < 20 {
+                not_b := b.bit_xor(4294967295)
+                f = b.bit_and(c).bit_or(not_b.bit_and(d))
+                k = 1518500249 // 0x5A827999
+            } else if i < 40 {
+                f = b.bit_xor(c).bit_xor(d)
+                k = 1859775393 // 0x6ED9EBA1
+            } else if i < 60 {
+                f = b.bit_and(c).bit_or(b.bit_and(d)).bit_or(c.bit_and(d))
+                k = 2400959708 // 0x8F1BBCDC
+            } else {
+                f = b.bit_xor(c).bit_xor(d)
+                k = 3395469782 // 0xCA62C1D6
+            }
+            temp := (rotl32(a, 5) + f + e + k + w[i]).bit_and(4294967295)
+            e = d
+            d = c
+            c = rotl32(b, 30)
+            b = a
+            a = temp
+        }
+
+        h0 = (h0 + a).bit_and(4294967295)
+        h1 = (h1 + b).bit_and(4294967295)
+        h2 = (h2 + c).bit_and(4294967295)
+        h3 = (h3 + d).bit_and(4294967295)
+        h4 = (h4 + e).bit_and(4294967295)
+    }
+
+    mut digest: []u8 = []
+    digest.reserve(20)
+    push_be32(&mut digest, h0)
+    push_be32(&mut digest, h1)
+    push_be32(&mut digest, h2)
+    push_be32(&mut digest, h3)
+    push_be32(&mut digest, h4)
+    digest
+}
+
+pub fn accept_key(client_key: string) -> string {
+    combined := bytes.from_text(client_key + WS_GUID)
+    digest := sha1(&combined)
+    base64.encode(&digest)
+}
+
+// ─── HTTP Upgrade Handshake ──────────────────────────────────────────────────
+
+pub enum HandshakeResult {
+    Incomplete,
+    Ok([]u8, i32), // (http_101_response_bytes, consumed_input_bytes)
+    Err(string),
+}
+
+fn trim_ows(s: string) -> string {
+    mut start := 0
+    mut end := s.len
+    while start < end && (s[start] == 32 || s[start] == 9) { start += 1 }
+    while end > start && (s[end - 1] == 32 || s[end - 1] == 9) { end -= 1 }
+    s[start..end]
+}
+
+fn pick_mqtt_subprotocol(raw: string) -> string {
+    mut start := 0
+    mut chosen := ""
+    mut i := 0
+    while i <= raw.len {
+        if i == raw.len || raw[i] == 44 {
+            tok := trim_ows(raw[start..i])
+            low := text.lower(tok.clone())
+            if low == "mqtt" { return "mqtt" }
+            if low == "mqttv3.1" && chosen.len == 0 { chosen = "mqttv3.1" }
+            start = i + 1
+        }
+        i += 1
+    }
+    chosen
+}
+
+pub fn try_handshake(buf: &[]u8, offset: i32) -> HandshakeResult {
+    avail := buf.len - offset
+    if avail <= 0 { return .Incomplete }
+    end_pos := match bytes.find_double_crlf(&buf, offset, buf.len) {
+        .Some(pos) => pos,
+        .None => {
+            if avail > MAX_HANDSHAKE_BYTES {
+                return .Err("WebSocket handshake exceeds size limit")
+            }
+            return .Incomplete
+        },
+    }
+    if end_pos - offset > MAX_HANDSHAKE_BYTES {
+        return .Err("WebSocket handshake exceeds size limit")
+    }
+    head_text := match bytes.decode_range(&buf, offset, end_pos) {
+        .Ok(s) => s,
+        .Err(_) => { return .Err("invalid UTF-8 in WebSocket handshake") },
+    }
+
+    mut ws_key := ""
+    mut ws_proto := ""
+    mut has_upgrade_ws := false
+    mut has_conn_upgrade := false
+    mut line_start := 0
+    mut line_idx := 0
+    mut i := 0
+    while i <= head_text.len {
+        at_end := i == head_text.len
+        is_crlf := !at_end && i + 1 < head_text.len && head_text[i] == 13 && head_text[i + 1] == 10
+        if at_end || is_crlf {
+            line := head_text[line_start..i]
+            if line_idx == 0 {
+                if !text.starts_with(line.clone(), "GET ") {
+                    return .Err("WebSocket handshake must use GET")
+                }
+            } else if line.len > 0 {
+                match text.find(line.clone(), ":") {
+                    .Some(colon) => {
+                        name := text.lower(trim_ows(line[0..colon]))
+                        val := trim_ows(line[(colon + 1)..line.len])
+                        if name == "sec-websocket-key" {
+                            ws_key = val
+                        } else if name == "sec-websocket-protocol" {
+                            picked := pick_mqtt_subprotocol(val)
+                            if picked.len > 0 { ws_proto = picked }
+                        } else if name == "upgrade" {
+                            if text.contains(text.lower(val), "websocket") { has_upgrade_ws = true }
+                        } else if name == "connection" {
+                            if text.contains(text.lower(val), "upgrade") { has_conn_upgrade = true }
+                        }
+                    },
+                    .None => {},
+                }
+            }
+            line_idx += 1
+            if is_crlf { i += 2; line_start = i } else { break }
+        } else {
+            i += 1
+        }
+    }
+
+    if !has_upgrade_ws || !has_conn_upgrade || ws_key.len == 0 {
+        return .Err("missing required WebSocket upgrade headers")
+    }
+
+    accept := accept_key(ws_key)
+    mut resp: []u8 = []
+    bytes.append_utf8(&mut resp, "HTTP/1.1 101 Switching Protocols\r\n")
+    bytes.append_utf8(&mut resp, "Upgrade: websocket\r\n")
+    bytes.append_utf8(&mut resp, "Connection: Upgrade\r\n")
+    bytes.append_utf8(&mut resp, "Sec-WebSocket-Accept: " + accept + "\r\n")
+    if ws_proto.len > 0 {
+        bytes.append_utf8(&mut resp, "Sec-WebSocket-Protocol: " + ws_proto + "\r\n")
+    }
+    bytes.append_utf8(&mut resp, "\r\n")
+    consumed := (end_pos + 4) - offset
+    .Ok(resp, consumed)
+}
+
+// ─── Frame Codec (RFC 6455 §5) ───────────────────────────────────────────────
+
+pub struct WsFrame {
+    fin: bool,
+    opcode: u8,
+    payload: []u8,
+}
+
+pub enum FrameResult {
+    Incomplete,
+    Ok(WsFrame, i32), // (frame, bytes_consumed)
+    Err(string),
+}
+
+pub fn decode_frame(buf: &[]u8, offset: i32, max_frame_bytes: i32, require_masked: bool) -> FrameResult {
+    avail := buf.len - offset
+    if avail < 2 { return .Incomplete }
+    b0 := i32(buf[offset])
+    b1 := i32(buf[offset + 1])
+
+    fin := b0 >= 128
+    rsv := (b0 / 16) % 8
+    if rsv != 0 { return .Err("non-zero WebSocket RSV bits") }
+    opcode := u8(b0 % 16)
+    masked := b1 >= 128
+    if require_masked && !masked {
+        return .Err("client WebSocket frame must be masked")
+    }
+    mut len7 := b1 % 128
+    mut pos := offset + 2
+    mut payload_len: i64 = i64(len7)
+
+    if len7 == 126 {
+        if offset + 4 > buf.len { return .Incomplete }
+        payload_len = i64(buf[pos]) * 256 + i64(buf[pos + 1])
+        pos += 2
+    } else if len7 == 127 {
+        if offset + 10 > buf.len { return .Incomplete }
+        if i32(buf[pos]) >= 128 { return .Err("invalid 64-bit WebSocket length") }
+        payload_len = 0
+        for i in 0..8 {
+            payload_len = payload_len * 256 + i64(buf[pos + i])
+        }
+        pos += 8
+    }
+
+    if max_frame_bytes > 0 && payload_len > i64(max_frame_bytes) {
+        return .Err("WebSocket frame exceeds maximum size")
+    }
+    if opcode >= u8(8) && (!fin || payload_len > 125) {
+        return .Err("invalid WebSocket control frame")
+    }
+
+    mut mask_offset := -1
+    if masked {
+        if pos + 4 > buf.len { return .Incomplete }
+        mask_offset = pos
+        pos += 4
+    }
+
+    plen := i32(payload_len)
+    if pos + plen > buf.len { return .Incomplete }
+
+    mut payload: []u8 = []
+    if plen > 0 {
+        payload.reserve(plen)
+        if masked {
+            m0 := i32(buf[mask_offset])
+            m1 := i32(buf[mask_offset + 1])
+            m2 := i32(buf[mask_offset + 2])
+            m3 := i32(buf[mask_offset + 3])
+            for i in 0..plen {
+                rem := i % 4
+                mk := if rem == 0 { m0 } else if rem == 1 { m1 } else if rem == 2 { m2 } else { m3 }
+                payload.push(u8(i32(buf[pos + i]).bit_xor(mk)))
+            }
+        } else {
+            bytes.extend_range(&mut payload, &buf, pos, pos + plen)
+        }
+    }
+
+    consumed := (pos + plen) - offset
+    .Ok(WsFrame { fin: fin, opcode: opcode, payload: payload }, consumed)
+}
+
+pub fn encode_server_frame(opcode: u8, payload: &[]u8) -> []u8 {
+    mut out: []u8 = []
+    out.reserve(payload.len + 10)
+    out.push(u8(128 + i32(opcode)))
+    n := payload.len
+    if n <= 125 {
+        out.push(u8(n))
+    } else if n <= 65535 {
+        out.push(u8(126))
+        out.push(u8((n / 256) % 256))
+        out.push(u8(n % 256))
+    } else {
+        out.push(u8(127))
+        len64 := i64(n)
+        for i in 0..8 {
+            shift := (7 - i) * 8
+            out.push(u8(len64.shr(shift).bit_and(255)))
+        }
+    }
+    bytes.extend(&mut out, &payload)
+    out
+}
+
+pub fn encode_binary(payload: &[]u8) -> []u8 {
+    encode_server_frame(OP_BINARY, &payload)
+}
+
+pub fn encode_pong(payload: &[]u8) -> []u8 {
+    encode_server_frame(OP_PONG, &payload)
+}
+
+pub fn encode_close(code: i32) -> []u8 {
+    mut payload: []u8 = []
+    if code > 0 {
+        payload.push(u8((code / 256) % 256))
+        payload.push(u8(code % 256))
+    }
+    encode_server_frame(OP_CLOSE, &payload)
+}
+
+// Encode a masked client WebSocket frame (useful for clients and tests).
+pub fn encode_client_frame(opcode: u8, payload: &[]u8, mask: [u8; 4]) -> []u8 {
+    mut out: []u8 = []
+    out.reserve(payload.len + 14)
+    out.push(u8(128 + i32(opcode)))
+    n := payload.len
+    if n <= 125 {
+        out.push(u8(128 + n))
+    } else if n <= 65535 {
+        out.push(u8(128 + 126))
+        out.push(u8((n / 256) % 256))
+        out.push(u8(n % 256))
+    } else {
+        out.push(u8(128 + 127))
+        len64 := i64(n)
+        for i in 0..8 {
+            shift := (7 - i) * 8
+            out.push(u8(len64.shr(shift).bit_and(255)))
+        }
+    }
+    for j in 0..4 { out.push(mask[j]) }
+    for i in 0..n {
+        mk := i32(mask[i % 4])
+        out.push(u8(i32(payload[i]).bit_xor(mk)))
+    }
+    out
+}

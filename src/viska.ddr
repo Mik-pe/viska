@@ -1,0 +1,26 @@
+// viska — Quiet MQTT 3.1.1 in Dunder.
+//
+// Submodules:
+//   import viska.topic   — MQTT 3.1.1 topic validation & wildcard matching ('+', '#', '$')
+//   import viska.packet  — MQTT 3.1.1 wire codec (all 14 control packet types)
+//   import viska.ws      — RFC 6455 WebSocket handshake & framing (with built-in SHA-1)
+//   import viska.client  — Synchronous MQTT 3.1.1 TCP client
+//   import viska.broker  — Multiplexed embeddable MQTT 3.1.1 TCP + WebSocket broker
+
+import .topic as topic
+
+pub const VERSION: string = "0.1.0"
+pub const MQTT_DEFAULT_PORT: u16 = 1883
+pub const MQTT_WS_DEFAULT_PORT: u16 = 9001
+
+pub fn valid_topic(name: string) -> bool {
+    topic.valid_topic_name(name)
+}
+
+pub fn valid_filter(filter: string) -> bool {
+    topic.valid_topic_filter(filter)
+}
+
+pub fn topic_matches(filter: string, topic_name: string) -> bool {
+    topic.matches(filter, topic_name)
+}

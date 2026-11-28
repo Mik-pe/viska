@@ -1,0 +1,84 @@
+// MQTT 3.1.1 topic validation and wildcard matching (§4.7).
+
+pub const MAX_TOPIC_BYTES: i32 = 65535
+
+// Validate a publish Topic Name: non-empty, <= 65535 bytes, no '+', '#', or NUL.
+pub fn valid_topic_name(topic: string) -> bool {
+    if topic.len == 0 || topic.len > MAX_TOPIC_BYTES { return false }
+    for b in topic.bytes() {
+        if b == 0 || b == 43 || b == 35 { return false }
+    }
+    true
+}
+
+// Validate a subscription Topic Filter: non-empty, <= 65535 bytes, no NUL,
+// '#' only as the final whole level, '+' only as a whole level.
+pub fn valid_topic_filter(filter: string) -> bool {
+    n := filter.len
+    if n == 0 || n > MAX_TOPIC_BYTES { return false }
+    for i in 0..n {
+        b := filter[i]
+        if b == 0 { return false }
+        if b == 35 {
+            // '#' must be the last character and preceded by '/' or start of string.
+            if i != n - 1 { return false }
+            if i > 0 && filter[i - 1] != 47 { return false }
+        } else if b == 43 {
+            // '+' must occupy an entire topic level.
+            if i > 0 && filter[i - 1] != 47 { return false }
+            if i + 1 < n && filter[i + 1] != 47 { return false }
+        }
+    }
+    true
+}
+
+fn split_levels(s: string) -> []string {
+    mut out: []string = []
+    mut start := 0
+    for i in 0..s.len {
+        if s[i] == 47 {
+            out.push(s[start..i])
+            start = i + 1
+        }
+    }
+    out.push(s[start..s.len])
+    out
+}
+
+// Match a valid MQTT 3.1.1 topic filter against a valid publish topic name.
+// Implements MQTT 3.1.1 §4.7 including §4.7.2 ($-prefixed topics do not match
+// a leading '+' or '#').
+pub fn matches(filter: string, topic: string) -> bool {
+    if !valid_topic_filter(filter) || !valid_topic_name(topic) { return false }
+
+    // §4.7.2: Topics beginning with '$' MUST NOT match filters starting with '#' or '+'.
+    if topic[0] == 36 && (filter[0] == 35 || filter[0] == 43) {
+        return false
+    }
+
+    if filter == topic { return true }
+    if filter == "#" { return true }
+
+    fl := split_levels(filter)
+    tl := split_levels(topic)
+    mut fi := 0
+    mut ti := 0
+    while fi < fl.len && ti < tl.len {
+        f := &fl[fi]
+        if f == "#" {
+            return true
+        }
+        if f != "+" && f != &tl[ti] {
+            return false
+        }
+        fi += 1
+        ti += 1
+    }
+
+    // "sport/tennis/#" matches "sport/tennis" (parent level with no trailing slash).
+    if ti == tl.len && fi == fl.len - 1 && fl[fi] == "#" {
+        return true
+    }
+
+    fi == fl.len && ti == tl.len
+}

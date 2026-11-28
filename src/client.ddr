@@ -1,0 +1,449 @@
+// Synchronous MQTT 3.1.1 TCP client.
+
+capability network
+
+import std.bytes as bytes
+import std.net as net
+import std.time as time
+import sys
+import .packet as packet
+
+pub struct Message {
+    topic: string,
+    payload: []u8,
+    qos: u8,
+    retain: bool,
+}
+
+impl Message {
+    pub fn payload_text(&self) -> Result<string, sys.IoError> {
+        bytes.decode(&self.payload)
+    }
+}
+
+pub struct ClientConfig {
+    host: string,
+    port: u16,
+    client_id: string,
+    keep_alive: u16,
+    clean_session: bool,
+    has_username: bool,
+    username: string,
+    has_password: bool,
+    password: []u8,
+    has_will: bool,
+    will: packet.Will,
+    timeout_ms: i32,
+    max_packet_bytes: i32,
+}
+
+impl ClientConfig {
+    pub fn new(host: string, port: u16, client_id: string) -> Self {
+        Self {
+            host: host.clone(),
+            port: port,
+            client_id: client_id.clone(),
+            keep_alive: u16(30),
+            clean_session: true,
+            has_username: false,
+            username: "",
+            has_password: false,
+            password: [],
+            has_will: false,
+            will: packet.empty_will(),
+            timeout_ms: 5000,
+            max_packet_bytes: 65536,
+        }
+    }
+
+    pub fn with_credentials(mut self, username: string, password: string) -> Self {
+        self.has_username = true
+        self.username = username.clone()
+        self.has_password = true
+        self.password = bytes.from_text(password)
+        self
+    }
+
+    pub fn with_will(mut self, will_topic: string, payload: string, qos: u8, retain: bool) -> Self {
+        self.has_will = true
+        self.will = packet.Will {
+            topic: will_topic.clone(),
+            payload: bytes.from_text(payload),
+            qos: qos,
+            retain: retain,
+        }
+        self
+    }
+
+    pub fn with_keep_alive(mut self, secs: u16) -> Self {
+        self.keep_alive = secs
+        self
+    }
+
+    pub fn with_timeout_ms(mut self, timeout_ms: i32) -> Self {
+        self.timeout_ms = timeout_ms
+        self
+    }
+}
+
+pub struct Client {
+    stream: net.TcpStream,
+    rx: []u8,
+    rx_off: i32,
+    next_pid: u16,
+    timeout_ms: i32,
+    max_packet_bytes: i32,
+    queued: []Message,
+}
+
+fn next_packet_id(c: &mut Client) -> u16 {
+    pid := c.next_pid
+    if c.next_pid == u16(65535) {
+        c.next_pid = u16(1)
+    } else {
+        c.next_pid = u16(i32(c.next_pid) + 1)
+    }
+    pid
+}
+
+fn compact_rx(c: &mut Client) {
+    if c.rx_off > 0 {
+        if c.rx_off >= c.rx.len {
+            c.rx.clear()
+        } else {
+            bytes.consume_prefix(&mut c.rx, c.rx_off)
+        }
+        c.rx_off = 0
+    }
+}
+
+fn write_packet(c: &mut Client, pkt: &packet.Packet) -> Result<(), string> {
+    raw := packet.encode(&pkt)?
+    mut off := 0
+    deadline := time.monotonic_ms() + i64(c.timeout_ms)
+    while off < raw.len {
+        match c.stream.write_range(&raw, off, raw.len - off) {
+            .Ok(n) => {
+                if n <= 0 { return .Err("connection closed while writing") }
+                off += i32(n)
+            },
+            .Err(err) => {
+                if err == sys.IoError.Interrupted { continue }
+                if err.is_would_block() {
+                    rem := deadline - time.monotonic_ms()
+                    if rem <= 0 { return .Err("write timed out") }
+                    mut ps := net.PollSet::new()
+                    ps.add(c.stream.fd(), net.poll_out())
+                    _ := ps.poll(i32(rem))
+                    continue
+                }
+                return .Err("socket write failed")
+            },
+        }
+    }
+    .Ok
+}
+
+// Read one complete MQTT packet within timeout_ms. Returns .Ok(.None) on timeout.
+fn read_packet(c: &mut Client, timeout_ms: i32) -> Result<Option<packet.Packet>, string> {
+    deadline := time.monotonic_ms() + i64(timeout_ms)
+    while true {
+        match packet.decode(&c.rx, c.rx_off, c.max_packet_bytes) {
+            .Ok(pkt, consumed) => {
+                c.rx_off += consumed
+                if c.rx_off >= c.rx.len || c.rx_off > 4096 {
+                    compact_rx(&mut c)
+                }
+                return .Ok(.Some(pkt))
+            },
+            .Err(msg) => { return .Err(msg) },
+            .Incomplete => {},
+        }
+
+        // Try non-blocking read before polling.
+        match c.stream.read_append(&mut c.rx, 8192) {
+            .Ok(n) => {
+                if n <= 0 { return .Err("connection closed by broker") }
+                continue
+            },
+            .Err(err) => {
+                if err == sys.IoError.Interrupted { continue }
+                if !err.is_would_block() {
+                    return .Err("socket read failed")
+                }
+            },
+        }
+
+        rem := deadline - time.monotonic_ms()
+        if rem <= 0 { return .Ok(.None) }
+        mut ps := net.PollSet::new()
+        ps.add(c.stream.fd(), net.poll_in())
+        match ps.poll(i32(rem)) {
+            .Ok(ready) => {
+                if ready == 0 { return .Ok(.None) }
+            },
+            .Err(err) => {
+                if err == sys.IoError.Interrupted { continue }
+                return .Err("poll failed")
+            },
+        }
+    }
+    .Ok(.None)
+}
+
+fn handle_incoming_publish(c: &mut Client, p: &packet.PublishPacket) -> Result<Message, string> {
+    if p.qos == u8(1) && p.packet_id != u16(0) {
+        ack := packet.Packet.PubAck(p.packet_id)
+        write_packet(&mut c, &ack)?
+    }
+    .Ok(Message {
+        topic: p.topic.clone(),
+        payload: p.payload.clone(),
+        qos: p.qos,
+        retain: p.retain,
+    })
+}
+
+impl Client {
+    pub fn connect(cfg: &ClientConfig) -> Result<Self, string> {
+        stream := match net.TcpStream::connect_host(cfg.host.clone(), cfg.port, cfg.timeout_ms) {
+            .Ok(s) => s,
+            .Err(_) => { return .Err("failed to connect to MQTT broker") },
+        }
+        _ := stream.set_nonblocking(true)
+        _ := stream.set_nodelay(true)
+
+        mut client := Self {
+            stream: stream,
+            rx: [],
+            rx_off: 0,
+            next_pid: u16(1),
+            timeout_ms: cfg.timeout_ms,
+            max_packet_bytes: cfg.max_packet_bytes,
+            queued: [],
+        }
+
+        conn := packet.Packet.Connect(packet.ConnectPacket {
+            protocol_name: "MQTT",
+            protocol_level: u8(4),
+            clean_session: cfg.clean_session,
+            keep_alive: cfg.keep_alive,
+            client_id: cfg.client_id.clone(),
+            has_will: cfg.has_will,
+            will: packet.Will {
+                topic: cfg.will.topic.clone(),
+                payload: cfg.will.payload.clone(),
+                qos: cfg.will.qos,
+                retain: cfg.will.retain,
+            },
+            has_username: cfg.has_username,
+            username: cfg.username.clone(),
+            has_password: cfg.has_password,
+            password: cfg.password.clone(),
+        })
+        write_packet(&mut client, &conn)?
+
+        resp := read_packet(&mut client, cfg.timeout_ms)?
+        match resp {
+            .Some(pkt) => {
+                match pkt {
+                    .ConnAck(ca) => {
+                        if ca.return_code != packet.CONNACK_ACCEPTED {
+                            return .Err(f"broker rejected CONNECT (code {ca.return_code})")
+                        }
+                        return .Ok(client)
+                    },
+                    _ => { return .Err("expected CONNACK from broker") },
+                }
+            },
+            .None => { return .Err("timed out waiting for CONNACK") },
+        }
+        .Err("unexpected CONNECT state")
+    }
+
+    pub fn publish(&mut self, topic_name: string, payload: &[]u8, qos: u8, retain: bool) -> Result<(), string> {
+        if qos > u8(1) { return .Err("viska client supports QoS 0 and QoS 1") }
+        mut pid := u16(0)
+        if qos == u8(1) {
+            pid = next_packet_id(&mut self)
+        }
+        pkt := packet.Packet.Publish(packet.PublishPacket {
+            dup: false,
+            qos: qos,
+            retain: retain,
+            topic: topic_name.clone(),
+            packet_id: pid,
+            payload: payload.clone(),
+        })
+        write_packet(&mut self, &pkt)?
+        if qos == u8(0) { return .Ok }
+
+        deadline := time.monotonic_ms() + i64(self.timeout_ms)
+        while true {
+            rem := deadline - time.monotonic_ms()
+            if rem <= 0 { return .Err("timed out waiting for PUBACK") }
+            next := read_packet(&mut self, i32(rem))?
+            match next {
+                .Some(p) => {
+                    match p {
+                        .PubAck(ack_pid) => {
+                            if ack_pid == pid { return .Ok }
+                        },
+                        .Publish(pub_pkt) => {
+                            msg := handle_incoming_publish(&mut self, &pub_pkt)?
+                            self.queued.push(move msg)
+                        },
+                        _ => {},
+                    }
+                },
+                .None => { return .Err("timed out waiting for PUBACK") },
+            }
+        }
+        .Ok
+    }
+
+    pub fn publish_text(&mut self, topic_name: string, payload: string, qos: u8, retain: bool) -> Result<(), string> {
+        raw := bytes.from_text(payload)
+        self.publish(topic_name, &raw, qos, retain)
+    }
+
+    pub fn subscribe(&mut self, filter: string, qos: u8) -> Result<u8, string> {
+        pid := next_packet_id(&mut self)
+        mut topics: []packet.SubscribeTopic = []
+        topics.push(packet.SubscribeTopic { filter: filter.clone(), qos: qos })
+        pkt := packet.Packet.Subscribe(packet.SubscribePacket {
+            packet_id: pid,
+            topics: topics,
+        })
+        write_packet(&mut self, &pkt)?
+
+        deadline := time.monotonic_ms() + i64(self.timeout_ms)
+        while true {
+            rem := deadline - time.monotonic_ms()
+            if rem <= 0 { return .Err("timed out waiting for SUBACK") }
+            next := read_packet(&mut self, i32(rem))?
+            match next {
+                .Some(p) => {
+                    match p {
+                        .SubAck(sa) => {
+                            if sa.packet_id == pid {
+                                if sa.return_codes.len == 0 { return .Err("empty SUBACK") }
+                                code := sa.return_codes[0]
+                                if code == packet.SUBACK_FAILURE {
+                                    return .Err("broker rejected subscription")
+                                }
+                                return .Ok(code)
+                            }
+                        },
+                        .Publish(pub_pkt) => {
+                            msg := handle_incoming_publish(&mut self, &pub_pkt)?
+                            self.queued.push(move msg)
+                        },
+                        _ => {},
+                    }
+                },
+                .None => { return .Err("timed out waiting for SUBACK") },
+            }
+        }
+        .Err("timed out waiting for SUBACK")
+    }
+
+    pub fn unsubscribe(&mut self, filter: string) -> Result<(), string> {
+        pid := next_packet_id(&mut self)
+        mut filters: []string = []
+        filters.push(filter.clone())
+        pkt := packet.Packet.Unsubscribe(packet.UnsubscribePacket {
+            packet_id: pid,
+            filters: filters,
+        })
+        write_packet(&mut self, &pkt)?
+
+        deadline := time.monotonic_ms() + i64(self.timeout_ms)
+        while true {
+            rem := deadline - time.monotonic_ms()
+            if rem <= 0 { return .Err("timed out waiting for UNSUBACK") }
+            next := read_packet(&mut self, i32(rem))?
+            match next {
+                .Some(p) => {
+                    match p {
+                        .UnsubAck(ack_pid) => {
+                            if ack_pid == pid { return .Ok }
+                        },
+                        .Publish(pub_pkt) => {
+                            msg := handle_incoming_publish(&mut self, &pub_pkt)?
+                            self.queued.push(move msg)
+                        },
+                        _ => {},
+                    }
+                },
+                .None => { return .Err("timed out waiting for UNSUBACK") },
+            }
+        }
+        .Ok
+    }
+
+    pub fn ping(&mut self) -> Result<(), string> {
+        pkt := packet.Packet.PingReq
+        write_packet(&mut self, &pkt)?
+        deadline := time.monotonic_ms() + i64(self.timeout_ms)
+        while true {
+            rem := deadline - time.monotonic_ms()
+            if rem <= 0 { return .Err("timed out waiting for PINGRESP") }
+            next := read_packet(&mut self, i32(rem))?
+            match next {
+                .Some(p) => {
+                    match p {
+                        .PingResp => { return .Ok },
+                        .Publish(pub_pkt) => {
+                            msg := handle_incoming_publish(&mut self, &pub_pkt)?
+                            self.queued.push(move msg)
+                        },
+                        _ => {},
+                    }
+                },
+                .None => { return .Err("timed out waiting for PINGRESP") },
+            }
+        }
+        .Ok
+    }
+
+    // Wait up to timeout_ms for the next incoming PUBLISH message.
+    // Returns .Ok(.None) on timeout.
+    pub fn poll_message(&mut self, timeout_ms: i32) -> Result<Option<Message>, string> {
+        if self.queued.len > 0 {
+            return .Ok(.Some(self.queued.remove(0)))
+        }
+        deadline := time.monotonic_ms() + i64(timeout_ms)
+        while true {
+            rem := deadline - time.monotonic_ms()
+            if rem < 0 { return .Ok(.None) }
+            next := read_packet(&mut self, i32(rem))?
+            match next {
+                .Some(p) => {
+                    match p {
+                        .Publish(pub_pkt) => {
+                            msg := handle_incoming_publish(&mut self, &pub_pkt)?
+                            return .Ok(.Some(msg))
+                        },
+                        _ => {},
+                    }
+                },
+                .None => { return .Ok(.None) },
+            }
+        }
+        .Ok(.None)
+    }
+
+    // Send MQTT DISCONNECT and close the underlying TCP socket.
+    pub fn disconnect(&mut self) -> Result<(), string> {
+        pkt := packet.Packet.Disconnect
+        _ := write_packet(&mut self, &pkt)
+        _ := self.stream.close()
+        .Ok
+    }
+
+    // Close the TCP socket abruptly without sending DISCONNECT (triggers LWT on broker).
+    pub fn close(&mut self) {
+        _ := self.stream.close()
+    }
+}

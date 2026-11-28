@@ -1,0 +1,252 @@
+// viska CLI — standalone MQTT 3.1.1 broker, publisher, and subscriber.
+//
+// Usage:
+//   viska broker [--host 127.0.0.1] [--port 1883] [--ws-port 9001] [--user U --pass P]
+//   viska pub    --topic T --message M [--host 127.0.0.1] [--port 1883] [--qos 0|1] [--retain] [--user U --pass P]
+//   viska sub    --topic FILTER [--host 127.0.0.1] [--port 1883] [--qos 0|1] [--count N] [--user U --pass P]
+
+capability network
+
+import std.net as net
+import std.sync as sync
+import sys
+import ..src.broker as broker
+import ..src.client as client
+
+fn parse_i32(raw: string) -> Option<i32> {
+    if raw.len == 0 { return .None }
+    mut val: i64 = 0
+    for b in raw.bytes() {
+        if b < 48 || b > 57 { return .None }
+        val = val * 10 + i64(b - 48)
+        if val > 2147483647 { return .None }
+    }
+    .Some(i32(val))
+}
+
+fn print_usage() {
+    print("viska — quiet MQTT 3.1.1 broker & client in Dunder")
+    print("")
+    print("Commands:")
+    print("  broker  Start an MQTT 3.1.1 TCP (+ optional WebSocket) broker")
+    print("  pub     Publish a single MQTT message")
+    print("  sub     Subscribe to a topic filter and print messages")
+    print("")
+    print("Examples:")
+    print("  viska broker --host 127.0.0.1 --port 1883 --ws-port 9001")
+    print("  viska sub --topic \"sensors/#\" --port 1883")
+    print("  viska pub --topic \"sensors/temp\" --message \"21.5\" --qos 1 --retain")
+}
+
+fn collect_args() -> []string {
+    mut out: []string = []
+    n := sys.arg_count()
+    for i in 1..n {
+        out.push(sys.arg(i))
+    }
+    out
+}
+
+fn cmd_broker(args: &[]string) -> i32 {
+    mut host := "127.0.0.1"
+    mut port := 1883
+    mut ws_port := 0
+    mut user := ""
+    mut pass := ""
+
+    mut i := 1
+    while i < args.len {
+        a := &args[i]
+        if a == "--host" && i + 1 < args.len {
+            host = args[i + 1].clone(); i += 2
+        } else if a == "--port" && i + 1 < args.len {
+            port = match parse_i32(args[i + 1].clone()) { .Some(v) => v, .None => { print("invalid --port"); return 2 } }
+            i += 2
+        } else if a == "--ws-port" && i + 1 < args.len {
+            ws_port = match parse_i32(args[i + 1].clone()) { .Some(v) => v, .None => { print("invalid --ws-port"); return 2 } }
+            i += 2
+        } else if a == "--user" && i + 1 < args.len {
+            user = args[i + 1].clone(); i += 2
+        } else if a == "--pass" && i + 1 < args.len {
+            pass = args[i + 1].clone(); i += 2
+        } else {
+            print(f"unknown option: {a}")
+            return 2
+        }
+    }
+
+    ip := match net.IpAddr::parse(host.clone()) {
+        .Ok(parsed) => parsed,
+        .Err(_) => { print(f"invalid bind IP: {host}"); return 2 },
+    }
+    tcp_addr := net.SocketAddr::new(ip, u16(port))
+    tcp_listener := match net.TcpListener::listen_addr(tcp_addr, 128) {
+        .Ok(l) => l,
+        .Err(_) => { print(f"failed to bind TCP {host}:{port}"); return 1 },
+    }
+
+    mut cfg := broker.BrokerConfig::default()
+    if user.len > 0 {
+        cfg = cfg.with_auth(user, pass)
+    }
+
+    cancel := match sync.CancelToken::on_shutdown_signals() {
+        .Ok(c) => c,
+        .Err(_) => sync.CancelToken::new(),
+    }
+
+    if ws_port > 0 {
+        ws_addr := net.SocketAddr::new(ip, u16(ws_port))
+        ws_listener := match net.TcpListener::listen_addr(ws_addr, 128) {
+            .Ok(l) => l,
+            .Err(_) => { print(f"failed to bind WebSocket {host}:{ws_port}"); return 1 },
+        }
+        print(f"viska broker listening on tcp://{host}:{port} and ws://{host}:{ws_port}")
+        match broker.serve_tcp_and_ws(&tcp_listener, &ws_listener, &cfg, &cancel) {
+            .Ok => 0,
+            .Err(_) => 1,
+        }
+    } else {
+        print(f"viska broker listening on tcp://{host}:{port}")
+        match broker.serve_tcp(&tcp_listener, &cfg, &cancel) {
+            .Ok => 0,
+            .Err(_) => 1,
+        }
+    }
+}
+
+fn cmd_pub(args: &[]string) -> i32 {
+    mut host := "127.0.0.1"
+    mut port := 1883
+    mut topic_name := ""
+    mut message := ""
+    mut qos := 0
+    mut retain := false
+    mut client_id := "viska-pub"
+    mut user := ""
+    mut pass := ""
+
+    mut i := 1
+    while i < args.len {
+        a := &args[i]
+        if a == "--host" && i + 1 < args.len { host = args[i + 1].clone(); i += 2 }
+        else if a == "--port" && i + 1 < args.len {
+            port = match parse_i32(args[i + 1].clone()) { .Some(v) => v, .None => { print("invalid --port"); return 2 } }
+            i += 2
+        } else if (a == "--topic" || a == "-t") && i + 1 < args.len { topic_name = args[i + 1].clone(); i += 2 }
+        else if (a == "--message" || a == "-m") && i + 1 < args.len { message = args[i + 1].clone(); i += 2 }
+        else if (a == "--qos" || a == "-q") && i + 1 < args.len {
+            qos = match parse_i32(args[i + 1].clone()) { .Some(v) => v, .None => { print("invalid --qos"); return 2 } }
+            i += 2
+        } else if a == "--retain" || a == "-r" { retain = true; i += 1 }
+        else if a == "--id" && i + 1 < args.len { client_id = args[i + 1].clone(); i += 2 }
+        else if a == "--user" && i + 1 < args.len { user = args[i + 1].clone(); i += 2 }
+        else if a == "--pass" && i + 1 < args.len { pass = args[i + 1].clone(); i += 2 }
+        else { print(f"unknown option: {a}"); return 2 }
+    }
+
+    if topic_name.len == 0 {
+        print("missing required --topic")
+        return 2
+    }
+
+    mut cfg := client.ClientConfig::new(host, u16(port), client_id)
+    if user.len > 0 { cfg = cfg.with_credentials(user, pass) }
+    mut c := match client.Client::connect(&cfg) {
+        .Ok(cli) => cli,
+        .Err(e) => { print(f"connect error: {e}"); return 1 },
+    }
+    match c.publish_text(topic_name, message, u8(qos), retain) {
+        .Ok => {},
+        .Err(e) => { print(f"publish error: {e}"); return 1 },
+    }
+    _ := c.disconnect()
+    0
+}
+
+fn cmd_sub(args: &[]string) -> i32 {
+    mut host := "127.0.0.1"
+    mut port := 1883
+    mut filter := "#"
+    mut qos := 1
+    mut count := 0
+    mut client_id := "viska-sub"
+    mut user := ""
+    mut pass := ""
+
+    mut i := 1
+    while i < args.len {
+        a := &args[i]
+        if a == "--host" && i + 1 < args.len { host = args[i + 1].clone(); i += 2 }
+        else if a == "--port" && i + 1 < args.len {
+            port = match parse_i32(args[i + 1].clone()) { .Some(v) => v, .None => { print("invalid --port"); return 2 } }
+            i += 2
+        } else if (a == "--topic" || a == "-t") && i + 1 < args.len { filter = args[i + 1].clone(); i += 2 }
+        else if (a == "--qos" || a == "-q") && i + 1 < args.len {
+            qos = match parse_i32(args[i + 1].clone()) { .Some(v) => v, .None => { print("invalid --qos"); return 2 } }
+            i += 2
+        } else if (a == "--count" || a == "-n") && i + 1 < args.len {
+            count = match parse_i32(args[i + 1].clone()) { .Some(v) => v, .None => { print("invalid --count"); return 2 } }
+            i += 2
+        } else if a == "--id" && i + 1 < args.len { client_id = args[i + 1].clone(); i += 2 }
+        else if a == "--user" && i + 1 < args.len { user = args[i + 1].clone(); i += 2 }
+        else if a == "--pass" && i + 1 < args.len { pass = args[i + 1].clone(); i += 2 }
+        else { print(f"unknown option: {a}"); return 2 }
+    }
+
+    mut cfg := client.ClientConfig::new(host, u16(port), client_id)
+    if user.len > 0 { cfg = cfg.with_credentials(user, pass) }
+    mut c := match client.Client::connect(&cfg) {
+        .Ok(cli) => cli,
+        .Err(e) => { print(f"connect error: {e}"); return 1 },
+    }
+    match c.subscribe(filter.clone(), u8(qos)) {
+        .Ok(_) => {},
+        .Err(e) => { print(f"subscribe error: {e}"); return 1 },
+    }
+
+    cancel := match sync.CancelToken::on_shutdown_signals() {
+        .Ok(tok) => tok,
+        .Err(_) => sync.CancelToken::new(),
+    }
+
+    mut received := 0
+    while !cancel.is_cancelled() {
+        match c.poll_message(500) {
+            .Ok(.Some(msg)) => {
+                txt := msg.payload_text().unwrap_or("<binary>")
+                print(f"{msg.topic} {txt}")
+                received += 1
+                if count > 0 && received >= count { break }
+            },
+            .Ok(.None) => {},
+            .Err(e) => {
+                print(f"disconnected: {e}")
+                return 1
+            },
+        }
+    }
+    _ := c.disconnect()
+    0
+}
+
+fn main() -> i32 {
+    args := collect_args()
+    if args.len == 0 || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
+        print_usage()
+        return 0
+    }
+    cmd := &args[0]
+    if cmd == "broker" {
+        return cmd_broker(&args)
+    }
+    if cmd == "pub" {
+        return cmd_pub(&args)
+    }
+    if cmd == "sub" {
+        return cmd_sub(&args)
+    }
+    print(f"unknown command: {cmd}")
+    print_usage()
+    2
+}

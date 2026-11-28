@@ -1,0 +1,584 @@
+// MQTT 3.1.1 wire-format codec (§2 and §3).
+// Pure Dunder, zero external dependencies, strict fixed-header validation.
+
+import std.bytes as bytes
+import .topic as topic
+
+pub const PKT_CONNECT: u8 = 1
+pub const PKT_CONNACK: u8 = 2
+pub const PKT_PUBLISH: u8 = 3
+pub const PKT_PUBACK: u8 = 4
+pub const PKT_PUBREC: u8 = 5
+pub const PKT_PUBREL: u8 = 6
+pub const PKT_PUBCOMP: u8 = 7
+pub const PKT_SUBSCRIBE: u8 = 8
+pub const PKT_SUBACK: u8 = 9
+pub const PKT_UNSUBSCRIBE: u8 = 10
+pub const PKT_UNSUBACK: u8 = 11
+pub const PKT_PINGREQ: u8 = 12
+pub const PKT_PINGRESP: u8 = 13
+pub const PKT_DISCONNECT: u8 = 14
+
+pub const CONNACK_ACCEPTED: u8 = 0
+pub const CONNACK_UNACCEPTABLE_PROTOCOL: u8 = 1
+pub const CONNACK_IDENTIFIER_REJECTED: u8 = 2
+pub const CONNACK_SERVER_UNAVAILABLE: u8 = 3
+pub const CONNACK_BAD_CREDENTIALS: u8 = 4
+pub const CONNACK_NOT_AUTHORIZED: u8 = 5
+
+pub const SUBACK_FAILURE: u8 = 128
+
+pub const MAX_REMAINING_LENGTH: i32 = 268435455
+
+pub struct Will {
+    topic: string,
+    payload: []u8,
+    qos: u8,
+    retain: bool,
+}
+
+pub struct ConnectPacket {
+    protocol_name: string,
+    protocol_level: u8,
+    clean_session: bool,
+    keep_alive: u16,
+    client_id: string,
+    has_will: bool,
+    will: Will,
+    has_username: bool,
+    username: string,
+    has_password: bool,
+    password: []u8,
+}
+
+pub struct ConnAckPacket {
+    session_present: bool,
+    return_code: u8,
+}
+
+pub struct PublishPacket {
+    dup: bool,
+    qos: u8,
+    retain: bool,
+    topic: string,
+    packet_id: u16,
+    payload: []u8,
+}
+
+pub struct SubscribeTopic {
+    filter: string,
+    qos: u8,
+}
+
+pub struct SubscribePacket {
+    packet_id: u16,
+    topics: []SubscribeTopic,
+}
+
+pub struct SubAckPacket {
+    packet_id: u16,
+    return_codes: []u8,
+}
+
+pub struct UnsubscribePacket {
+    packet_id: u16,
+    filters: []string,
+}
+
+pub enum Packet {
+    Connect(ConnectPacket),
+    ConnAck(ConnAckPacket),
+    Publish(PublishPacket),
+    PubAck(u16),
+    PubRec(u16),
+    PubRel(u16),
+    PubComp(u16),
+    Subscribe(SubscribePacket),
+    SubAck(SubAckPacket),
+    Unsubscribe(UnsubscribePacket),
+    UnsubAck(u16),
+    PingReq,
+    PingResp,
+    Disconnect,
+}
+
+pub enum DecodeResult {
+    Incomplete,
+    Ok(Packet, i32),
+    Err(string),
+}
+
+pub fn empty_will() -> Will {
+    Will { topic: "", payload: [], qos: u8(0), retain: false }
+}
+
+// ─── Remaining Length (§2.2.3) ───────────────────────────────────────────────
+
+pub fn encode_remaining_length(out: &mut []u8, value: i32) -> bool {
+    if value < 0 || value > MAX_REMAINING_LENGTH { return false }
+    mut x := value
+    while true {
+        mut encoded := x % 128
+        x = x / 128
+        if x > 0 {
+            encoded = encoded + 128
+        }
+        out.push(u8(encoded))
+        if x == 0 { break }
+    }
+    true
+}
+
+pub enum RemLenResult {
+    Incomplete,
+    Ok(i32, i32), // (value, bytes_consumed)
+    Err(string),
+}
+
+pub fn decode_remaining_length(buf: &[]u8, offset: i32) -> RemLenResult {
+    mut multiplier := 1
+    mut value := 0
+    mut pos := offset
+    mut count := 0
+    while true {
+        if pos >= buf.len { return .Incomplete }
+        if count >= 4 { return .Err("malformed remaining length (exceeds 4 bytes)") }
+        b := i32(buf[pos])
+        pos += 1
+        count += 1
+        value += (b % 128) * multiplier
+        if b < 128 {
+            return .Ok(value, count)
+        }
+        if count == 4 {
+            return .Err("malformed remaining length (continuation bit set on 4th byte)")
+        }
+        multiplier *= 128
+    }
+    .Incomplete
+}
+
+// ─── Helpers for MQTT UTF-8 strings & binary fields ──────────────────────────
+
+fn append_u16(out: &mut []u8, v: u16) {
+    n := i32(v)
+    out.push(u8((n / 256) % 256))
+    out.push(u8(n % 256))
+}
+
+fn append_mqtt_str(out: &mut []u8, s: string) -> bool {
+    if s.len > 65535 { return false }
+    append_u16(&mut out, u16(s.len))
+    bytes.append_utf8(&mut out, s)
+    true
+}
+
+fn append_mqtt_bytes(out: &mut []u8, data: &[]u8) -> bool {
+    if data.len > 65535 { return false }
+    append_u16(&mut out, u16(data.len))
+    bytes.extend(&mut out, &data)
+    true
+}
+
+fn read_u16(buf: &[]u8, pos: &mut i32, end: i32) -> Result<u16, string> {
+    if pos + 2 > end { return .Err("unexpected end of packet reading u16") }
+    hi := i32(buf[pos])
+    lo := i32(buf[pos + 1])
+    pos = pos + 2
+    .Ok(u16(hi * 256 + lo))
+}
+
+fn read_mqtt_bytes(buf: &[]u8, pos: &mut i32, end: i32) -> Result<[]u8, string> {
+    len_u16 := read_u16(&buf, &mut pos, end)?
+    n := i32(len_u16)
+    if pos + n > end { return .Err("unexpected end of packet reading binary field") }
+    mut out: []u8 = []
+    if n > 0 {
+        out.reserve(n)
+        bytes.extend_range(&mut out, &buf, pos, pos + n)
+    }
+    pos = pos + n
+    .Ok(out)
+}
+
+fn read_mqtt_str(buf: &[]u8, pos: &mut i32, end: i32) -> Result<string, string> {
+    len_u16 := read_u16(&buf, &mut pos, end)?
+    n := i32(len_u16)
+    if pos + n > end { return .Err("unexpected end of packet reading string") }
+    // MQTT §1.5.3: UTF-8 strings MUST NOT contain U+0000.
+    for i in pos..(pos + n) {
+        if buf[i] == 0 { return .Err("NUL byte in MQTT string") }
+    }
+    decoded := match bytes.decode_range(&buf, pos, pos + n) {
+        .Ok(s) => s,
+        .Err(_) => { return .Err("invalid UTF-8 in MQTT string") },
+    }
+    pos = pos + n
+    .Ok(decoded)
+}
+
+fn wrap_packet(header_byte: u8, body: &[]u8) -> Result<[]u8, string> {
+    mut out: []u8 = []
+    out.reserve(body.len + 5)
+    out.push(header_byte)
+    if !encode_remaining_length(&mut out, body.len) {
+        return .Err("packet exceeds MQTT maximum remaining length")
+    }
+    bytes.extend(&mut out, &body)
+    .Ok(out)
+}
+
+// ─── Encoder ─────────────────────────────────────────────────────────────────
+
+pub fn encode(pkt: &Packet) -> Result<[]u8, string> {
+    match pkt {
+        .Connect(c) => encode_connect(c),
+        .ConnAck(ca) => {
+            mut body: []u8 = []
+            body.push(if ca.session_present { u8(1) } else { u8(0) })
+            body.push(ca.return_code)
+            wrap_packet(u8(32), &body)
+        },
+        .Publish(p) => encode_publish(p),
+        .PubAck(pid) => encode_pid_only(u8(64), pid),
+        .PubRec(pid) => encode_pid_only(u8(80), pid),
+        .PubRel(pid) => encode_pid_only(u8(98), pid), // 0x62: flags MUST be 0010
+        .PubComp(pid) => encode_pid_only(u8(112), pid),
+        .Subscribe(s) => encode_subscribe(s),
+        .SubAck(sa) => encode_suback(sa),
+        .Unsubscribe(u) => encode_unsubscribe(u),
+        .UnsubAck(pid) => encode_pid_only(u8(176), pid),
+        .PingReq => {
+            out: []u8 = [u8(192), u8(0)]
+            .Ok(out)
+        },
+        .PingResp => {
+            out: []u8 = [u8(208), u8(0)]
+            .Ok(out)
+        },
+        .Disconnect => {
+            out: []u8 = [u8(224), u8(0)]
+            .Ok(out)
+        },
+    }
+}
+
+fn encode_pid_only(header_byte: u8, pid: u16) -> Result<[]u8, string> {
+    mut body: []u8 = []
+    append_u16(&mut body, pid)
+    wrap_packet(header_byte, &body)
+}
+
+fn encode_connect(c: &ConnectPacket) -> Result<[]u8, string> {
+    if c.has_will && c.will.qos > u8(2) {
+        return .Err("invalid will QoS")
+    }
+    mut body: []u8 = []
+    proto := if c.protocol_name.len > 0 { c.protocol_name.clone() } else { "MQTT" }
+    if !append_mqtt_str(&mut body, proto) { return .Err("protocol name too long") }
+    level := if c.protocol_level == u8(0) { u8(4) } else { c.protocol_level }
+    body.push(level)
+
+    mut flags := 0
+    if c.clean_session { flags += 2 }
+    if c.has_will {
+        flags += 4
+        flags += i32(c.will.qos) * 8
+        if c.will.retain { flags += 32 }
+    }
+    if c.has_password { flags += 64 }
+    if c.has_username { flags += 128 }
+    body.push(u8(flags))
+    append_u16(&mut body, c.keep_alive)
+
+    if !append_mqtt_str(&mut body, c.client_id.clone()) { return .Err("client_id too long") }
+    if c.has_will {
+        if !append_mqtt_str(&mut body, c.will.topic.clone()) { return .Err("will topic too long") }
+        if !append_mqtt_bytes(&mut body, &c.will.payload) { return .Err("will payload too long") }
+    }
+    if c.has_username {
+        if !append_mqtt_str(&mut body, c.username.clone()) { return .Err("username too long") }
+    }
+    if c.has_password {
+        if !append_mqtt_bytes(&mut body, &c.password) { return .Err("password too long") }
+    }
+    wrap_packet(u8(16), &body)
+}
+
+fn encode_publish(p: &PublishPacket) -> Result<[]u8, string> {
+    if p.qos > u8(2) { return .Err("invalid publish QoS") }
+    if !topic.valid_topic_name(p.topic.clone()) { return .Err("invalid publish topic name") }
+    mut hdr := 48 // 0x30
+    if p.dup { hdr += 8 }
+    hdr += i32(p.qos) * 2
+    if p.retain { hdr += 1 }
+
+    mut body: []u8 = []
+    body.reserve(p.topic.len + p.payload.len + 4)
+    if !append_mqtt_str(&mut body, p.topic.clone()) { return .Err("publish topic too long") }
+    if p.qos > u8(0) {
+        if p.packet_id == u16(0) { return .Err("QoS > 0 publish requires non-zero packet_id") }
+        append_u16(&mut body, p.packet_id)
+    }
+    bytes.extend(&mut body, &p.payload)
+    wrap_packet(u8(hdr), &body)
+}
+
+fn encode_subscribe(s: &SubscribePacket) -> Result<[]u8, string> {
+    if s.packet_id == u16(0) { return .Err("SUBSCRIBE requires non-zero packet_id") }
+    if s.topics.len == 0 { return .Err("SUBSCRIBE requires at least one topic filter") }
+    mut body: []u8 = []
+    append_u16(&mut body, s.packet_id)
+    for t in &s.topics {
+        if !topic.valid_topic_filter(t.filter.clone()) { return .Err("invalid topic filter") }
+        if t.qos > u8(2) { return .Err("invalid subscribe QoS") }
+        if !append_mqtt_str(&mut body, t.filter.clone()) { return .Err("topic filter too long") }
+        body.push(t.qos)
+    }
+    wrap_packet(u8(130), &body) // 0x82
+}
+
+fn encode_suback(sa: &SubAckPacket) -> Result<[]u8, string> {
+    mut body: []u8 = []
+    append_u16(&mut body, sa.packet_id)
+    for code in &sa.return_codes {
+        body.push(code)
+    }
+    wrap_packet(u8(144), &body) // 0x90
+}
+
+fn encode_unsubscribe(u: &UnsubscribePacket) -> Result<[]u8, string> {
+    if u.packet_id == u16(0) { return .Err("UNSUBSCRIBE requires non-zero packet_id") }
+    if u.filters.len == 0 { return .Err("UNSUBSCRIBE requires at least one topic filter") }
+    mut body: []u8 = []
+    append_u16(&mut body, u.packet_id)
+    for f in &u.filters {
+        if !append_mqtt_str(&mut body, f.clone()) { return .Err("unsubscribe filter too long") }
+    }
+    wrap_packet(u8(162), &body) // 0xA2
+}
+
+// ─── Decoder ─────────────────────────────────────────────────────────────────
+
+pub fn decode(buf: &[]u8, offset: i32, max_packet_bytes: i32) -> DecodeResult {
+    if offset >= buf.len { return .Incomplete }
+    first := i32(buf[offset])
+    pkt_type := u8(first / 16)
+    flags := first % 16
+
+    rem := match decode_remaining_length(&buf, offset + 1) {
+        .Incomplete => { return .Incomplete },
+        .Err(msg) => { return .Err(msg) },
+        .Ok(val, n) => (val, n),
+    }
+    rem_len := rem.0
+    rem_bytes := rem.1
+
+    if max_packet_bytes > 0 && rem_len > max_packet_bytes {
+        return .Err("MQTT packet exceeds maximum allowed size")
+    }
+
+    body_start := offset + 1 + rem_bytes
+    total_len := 1 + rem_bytes + rem_len
+    if offset + total_len > buf.len {
+        return .Incomplete
+    }
+    body_end := body_start + rem_len
+
+    parsed := match pkt_type {
+        1 => decode_connect(&buf, flags, body_start, body_end),
+        2 => decode_connack(&buf, flags, body_start, body_end),
+        3 => decode_publish(&buf, flags, body_start, body_end),
+        4 => decode_pid_packet(&buf, flags, 0, body_start, body_end, 4),
+        5 => decode_pid_packet(&buf, flags, 0, body_start, body_end, 5),
+        6 => decode_pid_packet(&buf, flags, 2, body_start, body_end, 6),
+        7 => decode_pid_packet(&buf, flags, 0, body_start, body_end, 7),
+        8 => decode_subscribe(&buf, flags, body_start, body_end),
+        9 => decode_suback(&buf, flags, body_start, body_end),
+        10 => decode_unsubscribe(&buf, flags, body_start, body_end),
+        11 => decode_pid_packet(&buf, flags, 0, body_start, body_end, 11),
+        12 => decode_empty_packet(flags, body_start, body_end, 12),
+        13 => decode_empty_packet(flags, body_start, body_end, 13),
+        14 => decode_empty_packet(flags, body_start, body_end, 14),
+        _ => .Err("invalid MQTT control packet type"),
+    }
+
+    match parsed {
+        .Ok(p) => .Ok(p, total_len),
+        .Err(e) => .Err(e),
+    }
+}
+
+fn decode_empty_packet(flags: i32, start: i32, end: i32, kind: i32) -> Result<Packet, string> {
+    if flags != 0 { return .Err("non-zero reserved flags on control packet") }
+    if end != start { return .Err("unexpected payload on zero-length packet") }
+    if kind == 12 { return .Ok(.PingReq) }
+    if kind == 13 { return .Ok(.PingResp) }
+    .Ok(.Disconnect)
+}
+
+fn decode_pid_packet(buf: &[]u8, flags: i32, expected_flags: i32, start: i32, end: i32, kind: i32) -> Result<Packet, string> {
+    if flags != expected_flags { return .Err("invalid fixed header flags") }
+    if end - start != 2 { return .Err("expected 2-byte packet identifier") }
+    mut pos := start
+    pid := read_u16(&buf, &mut pos, end)?
+    if kind == 4 { return .Ok(.PubAck(pid)) }
+    if kind == 5 { return .Ok(.PubRec(pid)) }
+    if kind == 6 { return .Ok(.PubRel(pid)) }
+    if kind == 7 { return .Ok(.PubComp(pid)) }
+    .Ok(.UnsubAck(pid))
+}
+
+fn decode_connect(buf: &[]u8, flags: i32, start: i32, end: i32) -> Result<Packet, string> {
+    if flags != 0 { return .Err("invalid CONNECT fixed header flags") }
+    mut pos := start
+    proto_name := read_mqtt_str(&buf, &mut pos, end)?
+    if pos + 4 > end { return .Err("truncated CONNECT variable header") }
+    proto_level := buf[pos]
+    c_flags := i32(buf[pos + 1])
+    pos += 2
+    keep_alive := read_u16(&buf, &mut pos, end)?
+
+    // Reserved bit 0 MUST be 0 (§3.1.2.3).
+    if c_flags % 2 != 0 { return .Err("CONNECT reserved flag bit must be 0") }
+
+    clean_session := (c_flags / 2) % 2 != 0
+    has_will := (c_flags / 4) % 2 != 0
+    will_qos := u8((c_flags / 8) % 4)
+    will_retain := (c_flags / 32) % 2 != 0
+    has_password := (c_flags / 64) % 2 != 0
+    has_username := (c_flags / 128) % 2 != 0
+
+    if !has_will && (will_qos != u8(0) || will_retain) {
+        return .Err("will QoS/retain set without will flag")
+    }
+    if has_will && will_qos > u8(2) {
+        return .Err("invalid will QoS value 3")
+    }
+    if has_password && !has_username {
+        return .Err("CONNECT password flag set without username flag")
+    }
+
+    client_id := read_mqtt_str(&buf, &mut pos, end)?
+    mut will := empty_will()
+    if has_will {
+        wt := read_mqtt_str(&buf, &mut pos, end)?
+        wp := read_mqtt_bytes(&buf, &mut pos, end)?
+        if !topic.valid_topic_name(wt.clone()) {
+            return .Err("invalid will topic name")
+        }
+        will = Will { topic: wt, payload: wp, qos: will_qos, retain: will_retain }
+    }
+    mut username := ""
+    if has_username {
+        username = read_mqtt_str(&buf, &mut pos, end)?
+    }
+    mut password: []u8 = []
+    if has_password {
+        password = read_mqtt_bytes(&buf, &mut pos, end)?
+    }
+    if pos != end {
+        return .Err("trailing bytes in CONNECT packet")
+    }
+
+    .Ok(.Connect(ConnectPacket {
+        protocol_name: proto_name,
+        protocol_level: proto_level,
+        clean_session: clean_session,
+        keep_alive: keep_alive,
+        client_id: client_id,
+        has_will: has_will,
+        will: will,
+        has_username: has_username,
+        username: username,
+        has_password: has_password,
+        password: password,
+    }))
+}
+
+fn decode_connack(buf: &[]u8, flags: i32, start: i32, end: i32) -> Result<Packet, string> {
+    if flags != 0 { return .Err("invalid CONNACK flags") }
+    if end - start != 2 { return .Err("CONNACK must be 2 bytes") }
+    ack_flags := buf[start]
+    if ack_flags > u8(1) { return .Err("invalid CONNACK acknowledge flags") }
+    .Ok(.ConnAck(ConnAckPacket {
+        session_present: ack_flags == u8(1),
+        return_code: buf[start + 1],
+    }))
+}
+
+fn decode_publish(buf: &[]u8, flags: i32, start: i32, end: i32) -> Result<Packet, string> {
+    dup := (flags / 8) % 2 != 0
+    qos := u8((flags / 2) % 4)
+    retain := flags % 2 != 0
+    if qos > u8(2) { return .Err("invalid PUBLISH QoS 3") }
+    if qos == u8(0) && dup { return .Err("PUBLISH DUP flag must be 0 for QoS 0") }
+
+    mut pos := start
+    t := read_mqtt_str(&buf, &mut pos, end)?
+    if !topic.valid_topic_name(t.clone()) { return .Err("invalid PUBLISH topic name") }
+
+    mut pid := u16(0)
+    if qos > u8(0) {
+        pid = read_u16(&buf, &mut pos, end)?
+        if pid == u16(0) { return .Err("PUBLISH QoS > 0 packet_id must be non-zero") }
+    }
+    mut payload: []u8 = []
+    if end > pos {
+        payload.reserve(end - pos)
+        bytes.extend_range(&mut payload, &buf, pos, end)
+    }
+    .Ok(.Publish(PublishPacket {
+        dup: dup,
+        qos: qos,
+        retain: retain,
+        topic: t,
+        packet_id: pid,
+        payload: payload,
+    }))
+}
+
+fn decode_subscribe(buf: &[]u8, flags: i32, start: i32, end: i32) -> Result<Packet, string> {
+    if flags != 2 { return .Err("SUBSCRIBE fixed header flags must be 0010") }
+    mut pos := start
+    pid := read_u16(&buf, &mut pos, end)?
+    if pid == u16(0) { return .Err("SUBSCRIBE packet_id must be non-zero") }
+    mut topics: []SubscribeTopic = []
+    while pos < end {
+        f := read_mqtt_str(&buf, &mut pos, end)?
+        if pos >= end { return .Err("missing QoS byte in SUBSCRIBE") }
+        q := buf[pos]
+        pos += 1
+        if q > u8(2) { return .Err("invalid requested QoS in SUBSCRIBE") }
+        topics.push(SubscribeTopic { filter: f, qos: q })
+    }
+    if topics.len == 0 { return .Err("SUBSCRIBE must contain at least one topic filter") }
+    .Ok(.Subscribe(SubscribePacket { packet_id: pid, topics: topics }))
+}
+
+fn decode_suback(buf: &[]u8, flags: i32, start: i32, end: i32) -> Result<Packet, string> {
+    if flags != 0 { return .Err("invalid SUBACK flags") }
+    mut pos := start
+    pid := read_u16(&buf, &mut pos, end)?
+    mut codes: []u8 = []
+    while pos < end {
+        codes.push(buf[pos])
+        pos += 1
+    }
+    if codes.len == 0 { return .Err("SUBACK must contain at least one return code") }
+    .Ok(.SubAck(SubAckPacket { packet_id: pid, return_codes: codes }))
+}
+
+fn decode_unsubscribe(buf: &[]u8, flags: i32, start: i32, end: i32) -> Result<Packet, string> {
+    if flags != 2 { return .Err("UNSUBSCRIBE fixed header flags must be 0010") }
+    mut pos := start
+    pid := read_u16(&buf, &mut pos, end)?
+    if pid == u16(0) { return .Err("UNSUBSCRIBE packet_id must be non-zero") }
+    mut filters: []string = []
+    while pos < end {
+        f := read_mqtt_str(&buf, &mut pos, end)?
+        filters.push(move f)
+    }
+    if filters.len == 0 { return .Err("UNSUBSCRIBE must contain at least one topic filter") }
+    .Ok(.Unsubscribe(UnsubscribePacket { packet_id: pid, filters: filters }))
+}

@@ -1,0 +1,905 @@
+// Embeddable, single-loop multiplexed MQTT 3.1.1 broker (TCP + WebSocket).
+// Supports QoS 0 & 1, retained messages, '+'/'#' wildcards, LWT, keepalive,
+// client ID takeover, optional auth, and CancelToken-driven shutdown.
+
+capability network
+
+import std.bytes as bytes
+import std.map as map
+import std.net as net
+import std.sync as sync
+import std.time as time
+import sys
+import .packet as packet
+import .topic as topic
+import .ws as ws
+
+pub struct BrokerConfig {
+    max_connections: i32,
+    max_packet_bytes: i32,
+    max_retained: i32,
+    connect_timeout_ms: i64,
+    allow_anonymous: bool,
+    username: string,
+    password: string,
+}
+
+impl BrokerConfig {
+    pub fn default() -> Self {
+        Self {
+            max_connections: 256,
+            max_packet_bytes: 65536,
+            max_retained: 1024,
+            connect_timeout_ms: 10000,
+            allow_anonymous: true,
+            username: "",
+            password: "",
+        }
+    }
+
+    pub fn with_auth(mut self, username: string, password: string) -> Self {
+        self.allow_anonymous = false
+        self.username = username.clone()
+        self.password = password.clone()
+        self
+    }
+
+    pub fn with_max_connections(mut self, n: i32) -> Self {
+        self.max_connections = n
+        self
+    }
+
+    pub fn with_max_packet_bytes(mut self, n: i32) -> Self {
+        self.max_packet_bytes = n
+        self
+    }
+}
+
+struct Subscription {
+    filter: string,
+    qos: u8,
+}
+
+struct RetainedMessage {
+    payload: []u8,
+    qos: u8,
+}
+
+// Connection state machine:
+//   0 = WS_HANDSHAKE (waiting for HTTP Upgrade)
+//   1 = AWAIT_CONNECT (waiting for MQTT CONNECT)
+//   2 = CONNECTED (active MQTT session)
+//   3 = CLOSING (flushing remaining write_buf before closing)
+struct ClientConn {
+    active: bool,
+    fd_slot: i32,
+    is_ws: bool,
+    state: i32,
+    client_id: string,
+    keep_alive_ms: i64,
+    last_activity_ms: i64,
+    connect_deadline_ms: i64,
+    rx_raw: []u8,
+    rx_raw_off: i32,
+    rx_mqtt: []u8,
+    rx_mqtt_off: i32,
+    tx_buf: []u8,
+    tx_off: i32,
+    next_pid: u16,
+    has_will: bool,
+    will: packet.Will,
+    subs: []Subscription,
+    clean_disconnect: bool,
+}
+
+fn new_conn() -> ClientConn {
+    ClientConn {
+        active: false,
+        fd_slot: -1,
+        is_ws: false,
+        state: 1,
+        client_id: "",
+        keep_alive_ms: 0,
+        last_activity_ms: 0,
+        connect_deadline_ms: 0,
+        rx_raw: [],
+        rx_raw_off: 0,
+        rx_mqtt: [],
+        rx_mqtt_off: 0,
+        tx_buf: [],
+        tx_off: 0,
+        next_pid: u16(1),
+        has_will: false,
+        will: packet.empty_will(),
+        subs: [],
+        clean_disconnect: false,
+    }
+}
+
+fn constant_time_eq_bytes(a: &[]u8, b: &[]u8) -> bool {
+    if a.len != b.len { return false }
+    mut diff := 0
+    for i in 0..a.len {
+        diff = diff.bit_or(i32(a[i]).bit_xor(i32(b[i])))
+    }
+    diff == 0
+}
+
+fn constant_time_eq_str(a: string, b: string) -> bool {
+    ab := bytes.from_text(a)
+    bb := bytes.from_text(b)
+    constant_time_eq_bytes(&ab, &bb)
+}
+
+fn conn_next_pid(c: &mut ClientConn) -> u16 {
+    pid := c.next_pid
+    if c.next_pid == u16(65535) {
+        c.next_pid = u16(1)
+    } else {
+        c.next_pid = u16(i32(c.next_pid) + 1)
+    }
+    pid
+}
+
+fn queue_raw_bytes(c: &mut ClientConn, data: &[]u8) {
+    if data.len == 0 { return }
+    if c.tx_off > 0 && c.tx_off >= c.tx_buf.len {
+        c.tx_buf.clear()
+        c.tx_off = 0
+    }
+    bytes.extend(&mut c.tx_buf, &data)
+}
+
+fn queue_mqtt_bytes(c: &mut ClientConn, raw_mqtt: &[]u8) {
+    if c.is_ws {
+        framed := ws.encode_binary(&raw_mqtt)
+        queue_raw_bytes(&mut c, &framed)
+    } else {
+        queue_raw_bytes(&mut c, &raw_mqtt)
+    }
+}
+
+fn queue_packet(c: &mut ClientConn, pkt: &packet.Packet) {
+    match packet.encode(&pkt) {
+        .Ok(raw) => { queue_mqtt_bytes(&mut c, &raw) },
+        .Err(_) => {},
+    }
+}
+
+fn compact_buf(buf: &mut []u8, off: &mut i32) {
+    if off > 0 {
+        if off >= buf.len {
+            buf.clear()
+        } else {
+            bytes.consume_prefix(&mut buf, off)
+        }
+        off = 0
+    }
+}
+
+fn min_qos(a: u8, b: u8) -> u8 {
+    if a < b { a } else { b }
+}
+
+fn highest_matching_qos(subs: &[]Subscription, topic_name: string) -> i32 {
+    mut best := -1
+    for s in subs {
+        if topic.matches(s.filter.clone(), topic_name.clone()) {
+            q := i32(s.qos)
+            if q > best { best = q }
+        }
+    }
+    best
+}
+
+fn route_publish(
+    conns: &mut []ClientConn,
+    retained: &mut map.Map<string, RetainedMessage>,
+    max_retained: i32,
+    topic_name: string,
+    payload: &[]u8,
+    pub_qos: u8,
+    retain: bool,
+) {
+    if retain {
+        if payload.len == 0 {
+            _ := retained.remove(topic_name.clone())
+        } else if retained.contains(topic_name.clone()) || retained.len() < max_retained {
+            retained.put(topic_name.clone(), RetainedMessage {
+                payload: payload.clone(),
+                qos: min_qos(pub_qos, u8(1)),
+            })
+        }
+    }
+
+    for i in 0..conns.len {
+        c := &mut conns[i]
+        if !c.active || c.state != 2 { continue }
+        best := highest_matching_qos(&c.subs, topic_name.clone())
+        if best < 0 { continue }
+        deliver_qos := min_qos(min_qos(pub_qos, u8(best)), u8(1))
+        mut pid := u16(0)
+        if deliver_qos == u8(1) {
+            pid = conn_next_pid(&mut c)
+        }
+        pkt := packet.Packet.Publish(packet.PublishPacket {
+            dup: false,
+            qos: deliver_qos,
+            retain: false,
+            topic: topic_name.clone(),
+            packet_id: pid,
+            payload: payload.clone(),
+        })
+        queue_packet(&mut c, &pkt)
+    }
+}
+
+fn close_connection(
+    conns: &mut []ClientConn,
+    cid: i32,
+    streams: &mut net.StreamSet,
+    retained: &mut map.Map<string, RetainedMessage>,
+    max_retained: i32,
+    active_conns: &mut i32,
+    fire_will: bool,
+) {
+    mut should_will := false
+    mut will_topic := ""
+    mut will_payload: []u8 = []
+    mut will_qos := u8(0)
+    mut will_retain := false
+
+    {
+        c := &mut conns[cid]
+        if !c.active { return }
+        if fire_will && c.state == 2 && !c.clean_disconnect && c.has_will {
+            should_will = true
+            will_topic = c.will.topic.clone()
+            will_payload = c.will.payload.clone()
+            will_qos = c.will.qos
+            will_retain = c.will.retain
+        }
+        if c.fd_slot >= 0 {
+            _ := streams.close(c.fd_slot)
+        }
+        c.active = false
+        c.fd_slot = -1
+        c.state = 1
+        c.client_id = ""
+        c.rx_raw.clear()
+        c.rx_raw_off = 0
+        c.rx_mqtt.clear()
+        c.rx_mqtt_off = 0
+        c.tx_buf.clear()
+        c.tx_off = 0
+        c.has_will = false
+        c.will = packet.empty_will()
+        c.subs.clear()
+        c.clean_disconnect = false
+        active_conns = active_conns - 1
+    }
+
+    if should_will {
+        route_publish(&mut conns, &mut retained, max_retained, will_topic, &will_payload, will_qos, will_retain)
+    }
+}
+
+fn flush_writes(
+    conns: &mut []ClientConn,
+    cid: i32,
+    streams: &mut net.StreamSet,
+    retained: &mut map.Map<string, RetainedMessage>,
+    max_retained: i32,
+    active_conns: &mut i32,
+) {
+    mut failed := false
+    mut done_closing := false
+    {
+        c := &mut conns[cid]
+        if !c.active || c.fd_slot < 0 { return }
+        while c.tx_off < c.tx_buf.len {
+            match streams.write_range(c.fd_slot, &c.tx_buf, c.tx_off, c.tx_buf.len - c.tx_off) {
+                .Ok(wrote) => {
+                    if wrote <= 0 { failed = true; break }
+                    c.tx_off += i32(wrote)
+                },
+                .Err(err) => {
+                    if err == sys.IoError.Interrupted { continue }
+                    if err.is_would_block() { break }
+                    failed = true
+                    break
+                },
+            }
+        }
+        if c.tx_off >= c.tx_buf.len {
+            c.tx_buf.clear()
+            c.tx_off = 0
+            if c.state == 3 {
+                done_closing = true
+            }
+        }
+    }
+    if failed {
+        close_connection(&mut conns, cid, &mut streams, &mut retained, max_retained, &mut active_conns, true)
+    } else if done_closing {
+        close_connection(&mut conns, cid, &mut streams, &mut retained, max_retained, &mut active_conns, false)
+    }
+}
+
+fn process_ws_frames(
+    conns: &mut []ClientConn,
+    cid: i32,
+    streams: &mut net.StreamSet,
+    retained: &mut map.Map<string, RetainedMessage>,
+    config: &BrokerConfig,
+    active_conns: &mut i32,
+) -> bool {
+    mut should_close := false
+    mut close_clean := false
+    {
+        c := &mut conns[cid]
+        if !c.active || !c.is_ws { return true }
+        if c.state == 0 {
+            match ws.try_handshake(&c.rx_raw, c.rx_raw_off) {
+                .Incomplete => { return true },
+                .Err(_) => {
+                    mut bad: []u8 = []
+                    bytes.append_utf8(&mut bad, "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+                    queue_raw_bytes(&mut c, &bad)
+                    c.state = 3
+                    return true
+                },
+                .Ok(resp, consumed) => {
+                    c.rx_raw_off += consumed
+                    compact_buf(&mut c.rx_raw, &mut c.rx_raw_off)
+                    queue_raw_bytes(&mut c, &resp)
+                    c.state = 1
+                },
+            }
+        }
+
+        while c.state == 1 || c.state == 2 {
+            match ws.decode_frame(&c.rx_raw, c.rx_raw_off, config.max_packet_bytes + 64, true) {
+                .Incomplete => break,
+                .Err(_) => {
+                    should_close = true
+                    break
+                },
+                .Ok(frame, consumed) => {
+                    c.rx_raw_off += consumed
+                    if frame.opcode == ws.OP_BINARY || frame.opcode == ws.OP_CONTINUATION {
+                        bytes.extend(&mut c.rx_mqtt, &frame.payload)
+                    } else if frame.opcode == ws.OP_PING {
+                        pong := ws.encode_pong(&frame.payload)
+                        queue_raw_bytes(&mut c, &pong)
+                    } else if frame.opcode == ws.OP_PONG {
+                        // keepalive pong ignored
+                    } else if frame.opcode == ws.OP_CLOSE {
+                        reply := ws.encode_close(1000)
+                        queue_raw_bytes(&mut c, &reply)
+                        c.state = 3
+                        close_clean = true
+                        break
+                    } else {
+                        should_close = true
+                        break
+                    }
+                },
+            }
+        }
+        compact_buf(&mut c.rx_raw, &mut c.rx_raw_off)
+    }
+
+    if should_close {
+        close_connection(&mut conns, cid, &mut streams, &mut retained, config.max_retained, &mut active_conns, !close_clean)
+        return false
+    }
+    true
+}
+
+fn handle_mqtt_packets(
+    conns: &mut []ClientConn,
+    cid: i32,
+    streams: &mut net.StreamSet,
+    retained: &mut map.Map<string, RetainedMessage>,
+    config: &BrokerConfig,
+    active_conns: &mut i32,
+    anon_seq: &mut i64,
+) {
+    while true {
+        if !conns[cid].active { return }
+        cur_state := conns[cid].state
+        if cur_state != 1 && cur_state != 2 { return }
+
+        mut decoded_opt: Option<packet.Packet> = .None
+        mut protocol_error := false
+        {
+            c := &mut conns[cid]
+            if c.is_ws {
+                match packet.decode(&c.rx_mqtt, c.rx_mqtt_off, config.max_packet_bytes) {
+                    .Incomplete => { return },
+                    .Err(_) => { protocol_error = true },
+                    .Ok(pkt, consumed) => {
+                        c.rx_mqtt_off += consumed
+                        if c.rx_mqtt_off >= c.rx_mqtt.len || c.rx_mqtt_off > 4096 {
+                            compact_buf(&mut c.rx_mqtt, &mut c.rx_mqtt_off)
+                        }
+                        decoded_opt = .Some(pkt)
+                    },
+                }
+            } else {
+                match packet.decode(&c.rx_raw, c.rx_raw_off, config.max_packet_bytes) {
+                    .Incomplete => { return },
+                    .Err(_) => { protocol_error = true },
+                    .Ok(pkt, consumed) => {
+                        c.rx_raw_off += consumed
+                        if c.rx_raw_off >= c.rx_raw.len || c.rx_raw_off > 4096 {
+                            compact_buf(&mut c.rx_raw, &mut c.rx_raw_off)
+                        }
+                        decoded_opt = .Some(pkt)
+                    },
+                }
+            }
+        }
+
+        if protocol_error {
+            close_connection(&mut conns, cid, &mut streams, &mut retained, config.max_retained, &mut active_conns, true)
+            return
+        }
+
+        pkt := match decoded_opt {
+            .Some(p) => p,
+            .None => { return },
+        }
+
+        now := time.monotonic_ms()
+        conns[cid].last_activity_ms = now
+
+        if cur_state == 1 {
+            // First packet MUST be CONNECT (§3.1.0).
+            match pkt {
+                .Connect(cp) => {
+                    proto_ok := (cp.protocol_name == "MQTT" && cp.protocol_level == u8(4)) ||
+                        (cp.protocol_name == "MQIsdp" && cp.protocol_level == u8(3))
+                    if !proto_ok {
+                        ack := packet.Packet.ConnAck(packet.ConnAckPacket {
+                            session_present: false,
+                            return_code: packet.CONNACK_UNACCEPTABLE_PROTOCOL,
+                        })
+                        queue_packet(&mut conns[cid], &ack)
+                        conns[cid].state = 3
+                        return
+                    }
+
+                    if cp.client_id.len == 0 && !cp.clean_session {
+                        ack := packet.Packet.ConnAck(packet.ConnAckPacket {
+                            session_present: false,
+                            return_code: packet.CONNACK_IDENTIFIER_REJECTED,
+                        })
+                        queue_packet(&mut conns[cid], &ack)
+                        conns[cid].state = 3
+                        return
+                    }
+
+                    if !config.allow_anonymous {
+                        mut authed := false
+                        if cp.has_username && cp.has_password {
+                            u_ok := constant_time_eq_str(cp.username.clone(), config.username.clone())
+                            expected_pw := bytes.from_text(config.password.clone())
+                            p_ok := constant_time_eq_bytes(&cp.password, &expected_pw)
+                            authed = u_ok && p_ok
+                        }
+                        if !authed {
+                            ack := packet.Packet.ConnAck(packet.ConnAckPacket {
+                                session_present: false,
+                                return_code: packet.CONNACK_BAD_CREDENTIALS,
+                            })
+                            queue_packet(&mut conns[cid], &ack)
+                            conns[cid].state = 3
+                            return
+                        }
+                    }
+
+                    mut assigned_id := cp.client_id.clone()
+                    if assigned_id.len == 0 {
+                        anon_seq = anon_seq + 1
+                        assigned_id = f"viska-anon-{anon_seq}"
+                    } else {
+                        // MQTT §3.1.4: Client ID takeover — disconnect existing client with same ID.
+                        for other in 0..conns.len {
+                            if other != cid && conns[other].active && conns[other].state == 2 &&
+                                conns[other].client_id == assigned_id {
+                                close_connection(&mut conns, other, &mut streams, &mut retained, config.max_retained, &mut active_conns, true)
+                            }
+                        }
+                    }
+
+                    {
+                        c := &mut conns[cid]
+                        c.client_id = assigned_id
+                        c.keep_alive_ms = i64(cp.keep_alive) * 1000
+                        c.has_will = cp.has_will
+                        c.will = cp.will
+                        c.state = 2
+                        ack := packet.Packet.ConnAck(packet.ConnAckPacket {
+                            session_present: false,
+                            return_code: packet.CONNACK_ACCEPTED,
+                        })
+                        queue_packet(&mut c, &ack)
+                    }
+                },
+                _ => {
+                    close_connection(&mut conns, cid, &mut streams, &mut retained, config.max_retained, &mut active_conns, false)
+                    return
+                },
+            }
+            continue
+        }
+
+        // State == 2 (CONNECTED)
+        match pkt {
+            .Connect(_) => {
+                // Second CONNECT is a protocol violation (§3.1.0).
+                close_connection(&mut conns, cid, &mut streams, &mut retained, config.max_retained, &mut active_conns, true)
+                return
+            },
+            .Publish(pub_pkt) => {
+                if pub_pkt.qos == u8(1) {
+                    ack := packet.Packet.PubAck(pub_pkt.packet_id)
+                    queue_packet(&mut conns[cid], &ack)
+                } else if pub_pkt.qos == u8(2) {
+                    // Downgrade cleanly: acknowledge receipt so clients don't stall.
+                    rec := packet.Packet.PubRec(pub_pkt.packet_id)
+                    queue_packet(&mut conns[cid], &rec)
+                }
+                route_publish(
+                    &mut conns,
+                    &mut retained,
+                    config.max_retained,
+                    pub_pkt.topic,
+                    &pub_pkt.payload,
+                    pub_pkt.qos,
+                    pub_pkt.retain,
+                )
+            },
+            .PubAck(_) => {},
+            .PubRec(pid) => {
+                rel := packet.Packet.PubRel(pid)
+                queue_packet(&mut conns[cid], &rel)
+            },
+            .PubRel(pid) => {
+                comp := packet.Packet.PubComp(pid)
+                queue_packet(&mut conns[cid], &comp)
+            },
+            .PubComp(_) => {},
+            .Subscribe(sub) => {
+                mut codes: []u8 = []
+                mut accepted_filters: []Subscription = []
+                for req in &sub.topics {
+                    if !topic.valid_topic_filter(req.filter.clone()) {
+                        codes.push(packet.SUBACK_FAILURE)
+                    } else {
+                        granted := min_qos(req.qos, u8(1))
+                        codes.push(granted)
+                        // Update existing subscription or append new one.
+                        mut updated := false
+                        for si in 0..conns[cid].subs.len {
+                            if conns[cid].subs[si].filter == req.filter {
+                                conns[cid].subs[si].qos = granted
+                                updated = true
+                                break
+                            }
+                        }
+                        if !updated {
+                            conns[cid].subs.push(Subscription {
+                                filter: req.filter.clone(),
+                                qos: granted,
+                            })
+                        }
+                        accepted_filters.push(Subscription {
+                            filter: req.filter.clone(),
+                            qos: granted,
+                        })
+                    }
+                }
+                suback := packet.Packet.SubAck(packet.SubAckPacket {
+                    packet_id: sub.packet_id,
+                    return_codes: codes,
+                })
+                queue_packet(&mut conns[cid], &suback)
+
+                // Deliver matching retained messages immediately (§3.3.1.3).
+                if accepted_filters.len > 0 && retained.len() > 0 {
+                    for ri in 0..retained.len() {
+                        rtopic := retained.key_at(ri).clone()
+                        mut best := -1
+                        for af in &accepted_filters {
+                            if topic.matches(af.filter.clone(), rtopic.clone()) {
+                                q := i32(af.qos)
+                                if q > best { best = q }
+                            }
+                        }
+                        if best >= 0 {
+                            rmsg := retained.value_at(ri)
+                            dqos := min_qos(rmsg.qos, u8(best))
+                            mut pid := u16(0)
+                            if dqos == u8(1) {
+                                pid = conn_next_pid(&mut conns[cid])
+                            }
+                            rpkt := packet.Packet.Publish(packet.PublishPacket {
+                                dup: false,
+                                qos: dqos,
+                                retain: true,
+                                topic: rtopic,
+                                packet_id: pid,
+                                payload: rmsg.payload.clone(),
+                            })
+                            queue_packet(&mut conns[cid], &rpkt)
+                        }
+                    }
+                }
+            },
+            .Unsubscribe(unsub) => {
+                for flt in &unsub.filters {
+                    mut idx := 0
+                    while idx < conns[cid].subs.len {
+                        if conns[cid].subs[idx].filter == flt {
+                            _ := conns[cid].subs.remove(idx)
+                        } else {
+                            idx += 1
+                        }
+                    }
+                }
+                unsuback := packet.Packet.UnsubAck(unsub.packet_id)
+                queue_packet(&mut conns[cid], &unsuback)
+            },
+            .PingReq => {
+                resp := packet.Packet.PingResp
+                queue_packet(&mut conns[cid], &resp)
+            },
+            .Disconnect => {
+                conns[cid].clean_disconnect = true
+                conns[cid].has_will = false
+                close_connection(&mut conns, cid, &mut streams, &mut retained, config.max_retained, &mut active_conns, false)
+                return
+            },
+            _ => {
+                close_connection(&mut conns, cid, &mut streams, &mut retained, config.max_retained, &mut active_conns, true)
+                return
+            },
+        }
+    }
+}
+
+fn accept_from(
+    listener: &net.TcpListener,
+    is_ws: bool,
+    conns: &mut []ClientConn,
+    streams: &mut net.StreamSet,
+    config: &BrokerConfig,
+    cancel: &sync.CancelToken,
+    active_conns: &mut i32,
+) {
+    while !cancel.is_cancelled() && active_conns < config.max_connections {
+        match listener.accept() {
+            .Ok(stream) => {
+                _ := stream.set_nonblocking(true)
+                _ := stream.set_nodelay(true)
+                fslot := streams.insert(move stream)
+                mut slot := -1
+                for i in 0..conns.len {
+                    if !conns[i].active { slot = i; break }
+                }
+                if slot < 0 {
+                    slot = conns.len
+                    conns.push(new_conn())
+                }
+                now := time.monotonic_ms()
+                c := &mut conns[slot]
+                c.active = true
+                c.fd_slot = fslot
+                c.is_ws = is_ws
+                c.state = if is_ws { 0 } else { 1 }
+                c.client_id = ""
+                c.keep_alive_ms = 0
+                c.last_activity_ms = now
+                c.connect_deadline_ms = now + config.connect_timeout_ms
+                c.rx_raw.clear()
+                c.rx_raw_off = 0
+                c.rx_mqtt.clear()
+                c.rx_mqtt_off = 0
+                c.tx_buf.clear()
+                c.tx_off = 0
+                c.next_pid = u16(1)
+                c.has_will = false
+                c.will = packet.empty_will()
+                c.subs.clear()
+                c.clean_disconnect = false
+                active_conns = active_conns + 1
+            },
+            .Err(err) => {
+                if err == sys.IoError.Interrupted { continue }
+                break
+            },
+        }
+    }
+}
+
+fn serve_inner(
+    tcp_listener: &net.TcpListener,
+    has_ws: bool,
+    ws_listener: Option<&net.TcpListener>,
+    config: &BrokerConfig,
+    cancel: &sync.CancelToken,
+) -> Result<(), sys.IoError> {
+    if config.max_connections < 1 || config.max_packet_bytes < 64 {
+        return .Err(.InvalidArgument)
+    }
+    nb := tcp_listener.set_nonblocking(true)
+    if !nb.ok { return .Err(sys.IoError::from_code(nb.error)) }
+    if has_ws {
+        match ws_listener {
+            .Some(wl) => {
+                wnb := wl.set_nonblocking(true)
+                if !wnb.ok { return .Err(sys.IoError::from_code(wnb.error)) }
+            },
+            .None => {},
+        }
+    }
+
+    mut streams := net.StreamSet::new()
+    mut poll := net.PollSet::new()
+    waker := poll.waker()?
+    cancel.attach_waker(&waker)
+
+    mut conns: []ClientConn = []
+    mut retained: map.Map<string, RetainedMessage> = map.Map::new()
+    mut active_conns := 0
+    mut anon_seq: i64 = 0
+
+    while !cancel.is_cancelled() {
+        // Flush any queued outgoing bytes and check timeouts.
+        now := time.monotonic_ms()
+        for cid in 0..conns.len {
+            if !conns[cid].active { continue }
+            if conns[cid].tx_off < conns[cid].tx_buf.len {
+                flush_writes(&mut conns, cid, &mut streams, &mut retained, config.max_retained, &mut active_conns)
+                if !conns[cid].active { continue }
+            }
+            st := conns[cid].state
+            if (st == 0 || st == 1) && now >= conns[cid].connect_deadline_ms {
+                close_connection(&mut conns, cid, &mut streams, &mut retained, config.max_retained, &mut active_conns, false)
+            } else if st == 2 && conns[cid].keep_alive_ms > 0 {
+                // MQTT §3.1.2.10: disconnect after 1.5 * keep_alive without traffic.
+                limit_ms := conns[cid].keep_alive_ms + conns[cid].keep_alive_ms / 2
+                if now - conns[cid].last_activity_ms >= limit_ms {
+                    close_connection(&mut conns, cid, &mut streams, &mut retained, config.max_retained, &mut active_conns, true)
+                }
+            }
+        }
+
+        if cancel.is_cancelled() { break }
+
+        poll.clear()
+        // Target encoding: -1 = TCP listener, -2 = WS listener, >= 0 = client slot.
+        mut targets: []i32 = []
+        if active_conns < config.max_connections {
+            targets.push(-1)
+            poll.add(tcp_listener.fd(), net.poll_in())
+            if has_ws {
+                match ws_listener {
+                    .Some(wl) => {
+                        targets.push(-2)
+                        poll.add(wl.fd(), net.poll_in())
+                    },
+                    .None => {},
+                }
+            }
+        }
+
+        for cid in 0..conns.len {
+            c := &conns[cid]
+            if !c.active || c.fd_slot < 0 { continue }
+            mut ev := 0
+            if c.state != 3 { ev += net.poll_in() }
+            if c.tx_off < c.tx_buf.len { ev += net.poll_out() }
+            if ev != 0 {
+                targets.push(cid)
+                poll.add(streams.fd(c.fd_slot), ev)
+            }
+        }
+
+        match poll.poll(250) {
+            .Ok(_) => {},
+            .Err(err) => {
+                if err == sys.IoError.Interrupted { continue }
+                return .Err(err)
+            },
+        }
+
+        if cancel.is_cancelled() { break }
+
+        for pi in 0..targets.len {
+            rev := poll.revents[pi]
+            if rev == 0 { continue }
+            tid := targets[pi]
+            if tid == -1 {
+                accept_from(&tcp_listener, false, &mut conns, &mut streams, &config, &cancel, &mut active_conns)
+                continue
+            }
+            if tid == -2 {
+                match ws_listener {
+                    .Some(wl) => {
+                        accept_from(&wl, true, &mut conns, &mut streams, &config, &cancel, &mut active_conns)
+                    },
+                    .None => {},
+                }
+                continue
+            }
+
+            if !conns[tid].active { continue }
+            if rev.bit_and(net.poll_err()) != 0 {
+                close_connection(&mut conns, tid, &mut streams, &mut retained, config.max_retained, &mut active_conns, true)
+                continue
+            }
+
+            if rev.bit_and(net.poll_in()) != 0 && conns[tid].state != 3 {
+                mut eof_or_err := false
+                mut read_any := false
+                max_buf := config.max_packet_bytes + 4096
+                while conns[tid].rx_raw.len - conns[tid].rx_raw_off < max_buf {
+                    match streams.read_append(conns[tid].fd_slot, &mut conns[tid].rx_raw, 8192) {
+                        .Ok(cnt) => {
+                            if cnt <= 0 {
+                                eof_or_err = true
+                                break
+                            }
+                            read_any = true
+                        },
+                        .Err(err) => {
+                            if err == sys.IoError.Interrupted { continue }
+                            if err.is_would_block() { break }
+                            eof_or_err = true
+                            break
+                        },
+                    }
+                }
+                if read_any {
+                    mut alive := true
+                    if conns[tid].is_ws {
+                        alive = process_ws_frames(&mut conns, tid, &mut streams, &mut retained, &config, &mut active_conns)
+                    }
+                    if alive && conns[tid].active {
+                        handle_mqtt_packets(&mut conns, tid, &mut streams, &mut retained, &config, &mut active_conns, &mut anon_seq)
+                    }
+                }
+                if conns[tid].active && eof_or_err {
+                    close_connection(&mut conns, tid, &mut streams, &mut retained, config.max_retained, &mut active_conns, true)
+                    continue
+                }
+            }
+
+            if conns[tid].active && conns[tid].tx_off < conns[tid].tx_buf.len {
+                flush_writes(&mut conns, tid, &mut streams, &mut retained, config.max_retained, &mut active_conns)
+            }
+        }
+    }
+
+    streams.close_all()
+    .Ok
+}
+
+// Serve MQTT 3.1.1 over TCP until cancel is triggered.
+pub fn serve_tcp(listener: &net.TcpListener, config: &BrokerConfig, cancel: &sync.CancelToken) -> Result<(), sys.IoError> {
+    serve_inner(&listener, false, .None, &config, &cancel)
+}
+
+// Serve MQTT 3.1.1 over TCP and WebSocket simultaneously until cancel is triggered.
+pub fn serve_tcp_and_ws(
+    tcp_listener: &net.TcpListener,
+    ws_listener: &net.TcpListener,
+    config: &BrokerConfig,
+    cancel: &sync.CancelToken,
+) -> Result<(), sys.IoError> {
+    serve_inner(&tcp_listener, true, .Some(&ws_listener), &config, &cancel)
+}
